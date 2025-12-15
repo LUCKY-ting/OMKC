@@ -1,0 +1,401 @@
+#include "mex.h"
+#include "math.h"
+#include "matrix.h"
+#include "stdlib.h"
+#include "float.h"
+#include "time.h"
+#include "string.h"
+
+#define Malloc(type,n) (type *)malloc((n)*sizeof(type))
+
+double maxfun(double a, double b)
+{
+    if (a >= b) return a;
+    else return b;
+}
+
+double minfun(double a, double b)
+{
+    if (a <= b) return a;
+    else return b;
+}
+
+double uniform(double a, double b)
+{
+    return ((double) rand())/ RAND_MAX * (b -a) + a;
+}
+
+int binornd(double p)
+{
+    int x;
+    double u;
+    u = uniform(0.0, 1.0);
+    x = (u <= p)? 1:0;
+    return(x);
+}
+
+
+int getRandInt(int lowerLimit, int upperLimit){ // get an randomized interger in [lowerLimit, upperLimit]
+    return lowerLimit + rand() % (upperLimit - lowerLimit + 1);
+}
+
+void randPerm(double *index, int N){
+    int i, r1, r2, tmp;
+    for(i=0; i < N; i++){
+        r1 = getRandInt(0, N-1);
+        r2 = getRandInt(0, N-1);
+        if (r1!=r2){
+            tmp =  index[r1];
+            index[r1]= index[r2];
+            index[r2] = tmp;
+        }
+    }
+}
+
+double squareNorm(double *x, int len){
+    int i;
+    double sum = 0;
+    for(i = 0;i < len; i++){
+        sum = sum + x[i] * x[i];
+    }
+    return sum;
+}
+
+int arr_maxvID(double *array, int len){
+    int i,maxId = -1;
+    double  maxv = -DBL_MAX;
+    for (i=0; i<len; i++){
+        if (array[i] > maxv){
+            maxv = array[i];
+            maxId = i;
+        }
+    }
+    return maxId;
+}
+
+void mexFunction(int nlhs, mxArray *plhs[],
+        int nrhs, const mxArray *prhs[])
+{
+    if(nrhs != 11) {
+        mexErrMsgIdAndTxt("MyToolbox:arrayProduct:nrhs",
+                "11 inputs required.");
+    }
+//     if(mxIsSparse(prhs[0])==0 || mxIsSparse(prhs[1])==0){
+//         mexErrMsgIdAndTxt("MyToolbox:arrayProduct:nrhs",
+//                 "data or label matrix is not sparse!");
+//     }
+    
+    double *data, *labels, *w, *mu, *a, *v, *wSNorm, *index, *x, *y, gamma,lambda, eta, beta, a_t, b_t,lloss, regu,floss,sum_bar_mu, *metrics;
+    int i,j,k,p,q,N,d,L,low,high,nonzerosNum,low1,high1,epoch,o,Y_t_size,n_Y_t_size,iter,maxIterNum;
+    mwIndex *ir, *jc, *ir1, *jc1;
+    int P, rfn, t, maxId, start,opt_num;
+    double pred_count, true_count,union_count, diffNum, misorder, maxPred_v, sum_tp, sum_fp, sum_fn, this_F, diff, cur_coeff;
+    double selfproduct, *avg_loss, cumu_loss, cur_loss;
+    /*Read Input Data*/
+    data = mxGetPr(prhs[0]);  // use the mxGetPr function to point to the input matrix data.
+    labels = mxGetPr(prhs[1]);
+    index = mxGetPr(prhs[2]);
+    start = mxGetScalar(prhs[3]);
+    rfn    = mxGetScalar(prhs[4]);  // the number of random features
+    P     = mxGetScalar(prhs[5]);  // the number of base kernels
+    lambda= mxGetScalar(prhs[6]);
+    eta = mxGetScalar(prhs[7]);
+    beta = mxGetScalar(prhs[8]);
+    maxIterNum = mxGetScalar(prhs[9]);
+    gamma = mxGetScalar(prhs[10]);
+    
+    // a column is an instance
+    d = (int)mxGetM(prhs[0]); //get Number of rows in array (d = rfn * P )
+    N = (int)mxGetN(prhs[0]); //get Number of columns in array
+    L = (int)mxGetM(prhs[1]); //the dimension of each label vector
+    
+    /* preparing outputs */ /*auxiliary variables for performing efficient updating */
+    plhs[0] = mxCreateDoubleMatrix(d, L, mxREAL);
+    v = mxGetPr(plhs[0]);
+    plhs[1] = mxCreateDoubleMatrix(P, L, mxREAL);
+    a = mxGetPr(plhs[1]);  //represent each w = a*v
+    plhs[2] = mxCreateDoubleMatrix(P, 1, mxREAL);
+    mu = mxGetPr(plhs[2]);
+    plhs[3] = mxCreateDoubleMatrix(P, L, mxREAL); //record the squared l2 norm of each w
+    wSNorm = mxGetPr(plhs[3]);
+    //store the online metric values://precision,recall,F1,macro_F1_score,micro_F1_score,hammingLoss,subsetAccuracy,rankingLoss,oneError,accuracy
+    plhs[4] = mxCreateDoubleMatrix(1, 10, mxREAL);
+    metrics = mxGetPr(plhs[4]);
+    plhs[5] = mxCreateDoubleMatrix(N, 1, mxREAL);
+    avg_loss = mxGetPr(plhs[5]);
+    
+    for (k = 0; k < P*L; k++){
+        a[k] = 1;
+    }
+    
+    double **pred_v = Malloc(double*,P);
+    for (k = 0 ; k < P; k++)
+        pred_v[k] = Malloc(double,L);
+    
+    double *mk_pred_v = Malloc(double,L); //store the multi-kernel predicted scores
+    double *mk_pred_y = Malloc(double,L);  //store the multi-kernel predicted result
+    
+    double *bar_mu = Malloc(double,P);
+    for (p = 0; p < P; p++){
+        bar_mu[p] = 1;
+        mu[p] = 1.0/P;
+    }
+    
+    double *tp = Malloc(double,L);
+    double *fp = Malloc(double,L);
+    double *fn = Malloc(double,L);
+    for (k = 0; k < L; k++){
+        tp[k] = 0;
+        fp[k] = 0;
+        fn[k] = 0;
+    }
+    
+    cumu_loss = 0;
+    opt_num = 0;
+    
+    /* start loop */
+    for(i = 0; i < N; i++)
+    {
+        j = index[i] - 1;
+        t = i + 1;
+        
+        // get each instance
+        low = j*d; high = (j+1)*d;
+        x = Malloc(double,d);
+        for (k = low; k < high; k++){
+            x[k-low] = data[k];
+        }
+        
+        // get each label vector
+        y = Malloc(double,L);  //1:relevant, 0: irrelevant
+        Y_t_size = 0;
+        low1 = j*L; high1 = (j+1)*L;
+        for (k = low1; k < high1; k++){
+            y[k-low1] = labels[k];
+            if (y[k-low1] == 1)
+                Y_t_size++; // record the number of relevant labels
+        }
+        n_Y_t_size = L - Y_t_size; // the number of irrelevant labels
+        
+        //make a combined prediction
+        for (k = 0; k < L; k++){
+            mk_pred_v[k] = 0;
+            for(p = 0; p < P; p++){
+                pred_v[p][k] = 0;
+                for (q = rfn*p; q < rfn*(p+1); q++){
+                    pred_v[p][k] += v[k*d + q] * x[q];
+                }
+                pred_v[p][k] = a[k*P+p] * pred_v[p][k];
+                mk_pred_v[k] += mu[p] * pred_v[p][k];
+            }
+        }
+        
+        //---------------- update Online Metrics-------------------------------
+        if (t > start){ //the data after start is used to evaluate the model
+            pred_count = 0;
+            true_count = 0;
+            union_count = 0;
+            maxPred_v = -DBL_MAX;
+            maxId = -1;
+            for (k = 0; k < L; k++){
+                if (mk_pred_v[k] > gamma){
+                    mk_pred_y[k] = 1;
+                    pred_count = pred_count + 1;
+                    true_count = true_count + mk_pred_y[k]*y[k];
+                }else
+                    mk_pred_y[k] = 0;
+                
+                if (mk_pred_y[k] == 1 || y[k] == 1)
+                    union_count = union_count + 1;
+                
+                if (mk_pred_v[k] > maxPred_v){
+                    maxPred_v = mk_pred_v[k];
+                    maxId = k;
+                }
+            }
+            
+            if (pred_count != 0) //update precision
+                metrics[0] = metrics[0] + true_count / pred_count;
+            else if (Y_t_size == 0)
+                metrics[0] = metrics[0] + 1;
+            
+            if (Y_t_size != 0) //update recall
+                metrics[1] = metrics[1] + true_count / Y_t_size;
+            else if (pred_count == 0)
+                metrics[1] = metrics[1] + 1;
+            
+            if (union_count != 0)   //update accuracy
+                metrics[9] =  metrics[9] + true_count / union_count;
+            else
+                metrics[9] =  metrics[9] + 1;
+            
+            diffNum = 0;
+            int *releIdx = Malloc(int,Y_t_size);
+            int *irreIdx = Malloc(int,n_Y_t_size);
+            int rc = 0,irc = 0;
+            for (k = 0; k < L; k++){  //update for macroF1 and microF1
+                if (y[k] == 1 &&  mk_pred_y[k] == 1)
+                    tp[k] = tp[k] + 1;
+                else if (y[k] == 1 && mk_pred_y[k] == 0)
+                    fn[k] = fn[k] + 1;
+                else if (y[k] == 0 && mk_pred_y[k] == 1)
+                    fp[k] = fp[k] + 1;
+                
+                if (y[k] != mk_pred_y[k])
+                    diffNum = diffNum + 1;
+                
+                if(y[k] == 1)
+                    releIdx[rc++] = k;
+                else
+                    irreIdx[irc++] = k;
+            }
+            
+            metrics[5] = metrics[5] + diffNum / L; //update hamming loss
+            metrics[6] = metrics[6] + (diffNum == 0); //update subset accuracy
+            
+            misorder = 0;
+            if(Y_t_size !=0 && n_Y_t_size !=0){ //update ranking loss and one error
+                for (k = 0; k < Y_t_size; k++){
+                    for (q = 0; q < n_Y_t_size; q++){
+                        if (mk_pred_v[releIdx[k]] <= mk_pred_v[irreIdx[q]])
+                            misorder = misorder + 1;
+                    }
+                }
+                metrics[7] = metrics[7] + misorder / (Y_t_size*n_Y_t_size);
+                if (y[maxId] == 0)
+                    metrics[8] = metrics[8] + 1;
+            }
+            free(releIdx);
+            free(irreIdx);
+        }
+        //---------------- end of updating Online Metrics-------------------------------
+        
+
+        for (iter = 0; iter < maxIterNum; iter++){  //perform online kernel selection and online model updating
+           
+            cur_loss = 0;
+            for (k = 0; k < L; k++){
+                if (y[k] == 1 && mk_pred_v[k] - gamma < 1){
+                    cur_loss += (1 - (mk_pred_v[k] - gamma))/Y_t_size;
+                }else if (y[k] == 0 && gamma - mk_pred_v[k] < 1){
+                    cur_loss += (1 - (gamma - mk_pred_v[k]))/n_Y_t_size;
+                }
+            }
+            cumu_loss = cumu_loss + cur_loss;
+            
+            for (p = 0; p < P; p++){ //update each multi-label model in each mapped feature space (w = a*v)
+                    selfproduct = 1;
+                    a_t = 0;
+                    b_t = 0;
+                    lloss = 0;
+                    regu = 0;
+                    cur_coeff = 0;
+                    for (k = 0; k < L; k++){
+                        regu += lambda/2 * wSNorm[k*P+p]; //compute ||w||^2 for k-th w
+                        a[k*P+p] = (1 - lambda*eta) * a[k*P+p]; //update a for k-th w
+                        wSNorm[k*P+p] = pow(1-lambda*eta, 2) * wSNorm[k*P+p]; //update ||w||^2 for k-th w
+                        if (y[k] == 1 && pred_v[p][k] - gamma < 1){
+                            a_t++;
+                            lloss += (1 - (pred_v[p][k] - gamma))/Y_t_size;
+                            cur_coeff = eta/Y_t_size;
+                            wSNorm[k*P+p] += pow(cur_coeff,2) * selfproduct + 2*(1-lambda*eta)*cur_coeff * pred_v[p][k]; //update ||w||^2 for k-th w
+                            
+                            for (q = rfn*p; q < rfn*(p+1); q++){
+                                v[k*d + q] = v[k*d + q] + cur_coeff/a[k*P+p] * x[q];//update v for k-th w
+                            }
+                            pred_v[p][k] = (1 - lambda*eta) * pred_v[p][k] + cur_coeff * selfproduct;  //update the predicted score
+                        }else if (y[k] == 0 && gamma - pred_v[p][k] < 1){
+                            b_t++;
+                            lloss += (1 - (gamma - pred_v[p][k]))/n_Y_t_size;
+                            cur_coeff = - eta / n_Y_t_size;
+                            wSNorm[k*P+p] += pow(cur_coeff,2) * selfproduct + 2*(1-lambda*eta)*cur_coeff * pred_v[p][k]; //update ||w||^2
+                            
+                            for (q = rfn*p; q < rfn*(p+1); q++){
+                                v[k*d +q] = v[k*d + q] + cur_coeff/a[k*P+p] * x[q];//update v for k-th w
+                            }
+                            pred_v[p][k] = (1 - lambda*eta) * pred_v[p][k] + cur_coeff * selfproduct;  //update the predicted score
+                        }else
+                            pred_v[p][k] = (1 - lambda*eta) * pred_v[p][k];//update the predicted score
+                    }
+                    
+                    //update bar_mu and mu
+                    cumu_loss = cumu_loss + mu[p] * regu;
+                    floss = lloss + regu;
+                    bar_mu[p] = bar_mu[p] * exp(-beta * floss);
+
+            }
+                
+            sum_bar_mu = 0;
+            for (p = 0; p < P; p++){
+                sum_bar_mu += bar_mu[p];
+            }
+            if (sum_bar_mu < 1e-10){  // to avoid dividing by zero
+                for (p = 0; p < P; p++){
+                    bar_mu[p] = bar_mu[p]*1e10;
+                }
+                sum_bar_mu = sum_bar_mu * 1e10;
+            }
+            for (p = 0; p < P; p++){
+                mu[p] = bar_mu[p]/sum_bar_mu; //update mu
+            }
+            //update the combined prediction
+            for (k = 0; k < L; k++){
+                mk_pred_v[k] = 0;
+                for(p = 0; p < P; p++){
+                    mk_pred_v[k] += mu[p] * pred_v[p][k];
+                }
+            }
+        }
+        
+        opt_num = opt_num + maxIterNum;
+        avg_loss[t] = cumu_loss/ opt_num;
+        
+        //printf("sum_bar_mu =%e \n",sum_bar_mu);
+        free(x);
+        free(y);
+    }
+    
+    
+    t = N - start; // the number of examples evaluated
+    metrics[0] = metrics[0]/t;
+    metrics[1] = metrics[1]/t;
+    if (metrics[0] != 0 && metrics[1] != 0)
+        metrics[2] = 2 * metrics[0] * metrics[1] / (metrics[0] + metrics[1]);
+    else
+        metrics[2] = 0;
+    metrics[5] = metrics[5]/t;
+    metrics[6] = metrics[6]/t;
+    metrics[7] = metrics[7]/t;
+    metrics[8] = metrics[8]/t;
+    metrics[9] = metrics[9]/t;
+    
+    metrics[3] = 0;
+    sum_tp = 0;
+    sum_fp = 0;
+    sum_fn = 0;
+    for(k = 0; k < L; k++){
+        this_F = 0;
+        if (tp[k] != 0 || fp[k]!= 0 || fn[k] != 0)
+            this_F = (2*tp[k]) / (2*tp[k] + fp[k] + fn[k]);
+        metrics[3] = metrics[3] + this_F;
+        
+        sum_tp = sum_tp + tp[k];
+        sum_fp = sum_fp + fp[k];
+        sum_fn = sum_fn + fn[k];
+    }
+    metrics[3] = metrics[3] / L;
+    metrics[4] = (2*sum_tp) / (2*sum_tp + sum_fp + sum_fn);
+    
+    
+    for (k = 0 ; k < P; k++)
+        free(pred_v[k]);
+    free(pred_v);
+    free(bar_mu);
+    free(mk_pred_v);
+    free(mk_pred_y);
+    free(tp);
+    free(fp);
+    free(fn);
+    
+    //mxDestroyArray(wSNorm);
+}
